@@ -54,6 +54,22 @@ globals:
   - id: target_gear
     type: int
     initial_value: '1'
+  - id: heater_on_millis
+    type: uint32_t
+    initial_value: '0'
+  - id: last_running_state
+    type: int
+    initial_value: '-1'
+  - id: last_update_millis
+    type: uint32_t
+    initial_value: '0'
+  - id: has_received_data
+    type: bool
+    initial_value: 'false'
+  - id: total_runtime_minutes
+    type: float
+    initial_value: '0'
+    restore_value: true
 
 # ---------------------------------------------------------------------
 # Vevor / BYD diesel heater BLE protocol (GATT service 0xFFE0,
@@ -149,6 +165,22 @@ script:
           val1: !lambda 'return level;'
           val2: 0
 
+  - id: set_temperature
+    parameters:
+      temp: int
+    then:
+      - script.execute:
+          id: send_cmd
+          cmd: 2
+          val1: 2
+          val2: 0
+      - delay: 1000ms
+      - script.execute:
+          id: send_cmd
+          cmd: 4
+          val1: !lambda 'return temp;'
+          val2: 0
+
   - id: heater_power_on
     then:
       - script.execute:
@@ -169,6 +201,50 @@ interval:
   - interval: 3s
     then:
       - script.execute: poll_status
+
+  # Safety check: max runtime and overheat protection, every 15s.
+  # This is a software-level safety net on top of whatever protection
+  # the heater's own firmware has; it does not replace it.
+  - interval: 15s
+    then:
+      - lambda: |-
+          // Track and publish runtime
+          if (id(heater_on_millis) > 0) {
+            uint32_t elapsed_min = (millis() - id(heater_on_millis)) / 60000;
+            id(heater_runtime).publish_state(elapsed_min);
+
+            // Total runtime (survives restarts): 15s = 0.25 min per tick
+            id(total_runtime_minutes) += 0.25f;
+            id(heater_total_runtime).publish_state(id(total_runtime_minutes) / 60.0f);
+
+            // Max runtime check (0 = disabled)
+            float max_runtime = id(heater_max_runtime).state;
+            if (max_runtime > 0 && elapsed_min >= (uint32_t)max_runtime) {
+              ESP_LOGW("SAFETY", "Max runtime reached (%u min) - turning heater off", elapsed_min);
+              id(heater_on_millis) = 0;
+              id(last_running_state) = 0;
+              id(heater_power_off).execute();
+            }
+          } else {
+            id(heater_runtime).publish_state(0);
+          }
+
+          // Overheat protection: shut the heater off, in addition to the
+          // plain alarm sensor below.
+          if (id(heater_case_temp).has_state() &&
+              id(heater_case_temp).state > id(heater_overheat_threshold).state &&
+              id(heater_status_byte).has_state() && (int)id(heater_status_byte).state != 0) {
+            ESP_LOGE("SAFETY", "Overheat detected (%.0f°C) - turning heater off", id(heater_case_temp).state);
+            id(heater_on_millis) = 0;
+            id(last_running_state) = 0;
+            id(heater_power_off).execute();
+          }
+
+          // Low-voltage warning (alarm only, no automatic shutdown)
+          if (id(heater_voltage).has_state() && id(heater_voltage).state > 0.1f &&
+              id(heater_voltage).state < id(heater_low_voltage_threshold).state) {
+            ESP_LOGW("SAFETY", "Low supply voltage: %.1fV", id(heater_voltage).state);
+          }
 
 sensor:
   - platform: template
@@ -209,6 +285,21 @@ sensor:
     accuracy_decimals: 0
     internal: true
 
+  - platform: template
+    id: heater_runtime
+    name: "Heater Runtime"
+    unit_of_measurement: "min"
+    accuracy_decimals: 0
+    icon: mdi:timer-sand
+
+  - platform: template
+    id: heater_total_runtime
+    name: "Heater Total Runtime"
+    unit_of_measurement: "h"
+    accuracy_decimals: 1
+    icon: mdi:history
+    state_class: total_increasing
+
   - platform: ble_client
     type: characteristic
     name: "Heater Internal Receiver"
@@ -241,10 +332,23 @@ sensor:
 
       if (d[0] != 0xAA || d[1] != 0x66) return NAN;
 
+      id(last_update_millis) = millis();
+      id(has_received_data) = true;
+
       int running_state = d[3];
       int error_code     = d[35] & 0x3F;
       int running_step   = d[5];
       int running_mode   = d[8];
+
+      // Runtime tracking: remember the start time when the heater
+      // transitions from off -> on
+      if (id(last_running_state) == 0 && running_state != 0) {
+        id(heater_on_millis) = millis();
+      }
+      if (running_state == 0) {
+        id(heater_on_millis) = 0;
+      }
+      id(last_running_state) = running_state;
 
       int set_level = d[10];
       if (set_level < 1) set_level = 1;
@@ -268,7 +372,16 @@ sensor:
 
       if (error_code != 0) {
         id(heater_error_id).publish_state(error_code);
-        id(heater_status_text).publish_state("E-" + std::to_string(error_code));
+        static const char* const error_names[] = {
+          "No error", "Start failure", "No fuel", "Supply voltage out of range",
+          "Outlet sensor fault", "Inlet sensor fault", "Pump fault",
+          "Fan fault", "Ignition unit fault", "Overheat", "Overheat sensor fault"
+        };
+        if (error_code >= 1 && error_code <= 10) {
+          id(heater_status_text).publish_state("E-" + std::to_string(error_code) + ": " + error_names[error_code]);
+        } else {
+          id(heater_status_text).publish_state("E-" + std::to_string(error_code));
+        }
       } else {
         id(heater_error_id).publish_state(0);
         if (running_state == 0) id(heater_status_text).publish_state("OFF");
@@ -290,6 +403,97 @@ text_sensor:
     name: "Heater Raw Debug"
     id: heater_raw
     icon: mdi:code-tags
+
+number:
+  - platform: template
+    name: "Heater Set Temperature"
+    id: heater_set_temperature
+    unit_of_measurement: "°C"
+    min_value: 8
+    max_value: 36
+    step: 1
+    initial_value: 20
+    restore_value: true
+    optimistic: true
+    icon: mdi:thermometer
+    set_action:
+      - script.execute:
+          id: set_temperature
+          temp: !lambda 'return (int)x;'
+
+  - platform: template
+    name: "Heater Max Runtime"
+    id: heater_max_runtime
+    unit_of_measurement: "min"
+    min_value: 0
+    max_value: 600
+    step: 10
+    initial_value: 120
+    restore_value: true
+    optimistic: true
+    icon: mdi:timer-cog-outline
+    # 0 = disabled (no automatic shutdown)
+
+  - platform: template
+    name: "Heater Overheat Threshold"
+    id: heater_overheat_threshold
+    unit_of_measurement: "°C"
+    min_value: 30
+    max_value: 300
+    step: 1
+    initial_value: 220
+    restore_value: true
+    optimistic: true
+    icon: mdi:thermometer-alert
+    # The "case temperature" sensor tracks what the official Vevor/BYD
+    # app calls "body temperature" (cross-checked and confirmed matching
+    # on our own unit), and it varies a lot with power level, not just
+    # ambient temperature. On one unit we measured roughly: ~60°C at a
+    # low power level / near-freezing ambient after days of runtime,
+    # ~170°C at level 7, and >200°C within seconds of switching to level
+    # 10. Treat 220°C only as a starting point, not a universal safe
+    # value - observe your own unit's steady-state temperature at the
+    # power level(s) you actually run, at full output in particular,
+    # and set this with real margin above that. max_value is 300°C since
+    # higher power levels can exceed the sensor's old 200°C cap.
+
+  - platform: template
+    name: "Heater Low Voltage Threshold"
+    id: heater_low_voltage_threshold
+    unit_of_measurement: "V"
+    min_value: 9
+    max_value: 13
+    step: 0.1
+    initial_value: 11.5
+    restore_value: true
+    optimistic: true
+    icon: mdi:car-battery
+
+binary_sensor:
+  - platform: template
+    name: "Heater Overheat Alarm"
+    id: heater_overheat_alarm
+    device_class: heat
+    lambda: |-
+      if (!id(heater_case_temp).has_state()) return false;
+      return id(heater_case_temp).state > id(heater_overheat_threshold).state;
+
+  - platform: template
+    name: "Heater Low Voltage Alarm"
+    id: heater_low_voltage_alarm
+    device_class: problem
+    lambda: |-
+      if (!id(heater_voltage).has_state() || id(heater_voltage).state < 0.1f) return false;
+      return id(heater_voltage).state < id(heater_low_voltage_threshold).state;
+
+  - platform: template
+    name: "Heater Unreachable"
+    id: heater_unreachable
+    device_class: problem
+    lambda: |-
+      if (!id(has_received_data)) return true;
+      if (!id(heater_ble).connected()) return true;
+      return (millis() - id(last_update_millis)) > 120000; // 2 minutes without a status update
 
 switch:
   - platform: template

@@ -103,9 +103,41 @@ aren't exposed by this YAML but are easy to add if you need them.
 5. The device should auto-discover in Home Assistant via mDNS. You'll get:
    - a **Heater Power** switch
    - a **Heater Power Level** select (1–10)
-   - sensors for voltage, case/cabin temperature, error code
-   - a status text sensor and a raw debug hex sensor (useful if you need to
-     adapt this for a different heater variant)
+   - a **Heater Set Temperature** number (for temperature/auto mode)
+   - sensors for voltage, case/cabin temperature, error code, runtime (since
+     last start, and total across restarts)
+   - a status text sensor (now includes a readable error message, e.g.
+     `E-9: Overheat`, for the ten documented error codes) and a raw debug hex
+     sensor (useful if you need to adapt this for a different heater variant)
+   - built-in safety features — see below
+
+## Safety features
+
+On top of whatever protection the heater's own firmware has, the YAML adds a
+software-level safety net, checked every 15s:
+
+- **Overheat protection** — if `Heater Case Temp` exceeds the
+  **Heater Overheat Threshold** number while the heater is running, it is
+  switched off and an `overheat_alarm` binary sensor turns on.
+  ⚠️ **The case/"body" temperature sensor varies a lot with power level, not
+  just ambient temperature** — on one unit we measured roughly 60°C at a low
+  power level near freezing, ~170°C at level 7, and over 200°C within
+  seconds of switching to level 10. The shipped default (220°C) is only a
+  starting point: watch your own unit's steady-state temperature at the
+  power level(s) you actually run — full output in particular — before
+  trusting this number, and set real margin above what you observe.
+- **Max runtime** — if `Heater Max Runtime` (minutes, 0 = disabled) is
+  exceeded since the heater last turned on, it is switched off automatically.
+- **Low-voltage alarm** — `Heater Low Voltage Alarm` turns on below
+  `Heater Low Voltage Threshold`; this only warns, it does not shut the
+  heater down (a diesel heater mid-combustion needs its glow plug/fan power,
+  so an automatic cutoff here could do more harm than good).
+- **Unreachable sensor** — `Heater Unreachable` turns on if the ESP32 hasn't
+  seen a valid status frame for 2 minutes (BLE disconnected, heater powered
+  off at the breaker, out of range, etc.).
+
+All thresholds are exposed as `number` entities in Home Assistant
+(`restore_value: true`), so you can tune them per-unit without reflashing.
 
 ## Home Assistant dashboard example
 
@@ -117,10 +149,9 @@ row — plus notes on which HACS cards it needs and how to install it.
 
 ## Caveats / things we haven't nailed down
 
-- The exact meaning of a "temperature mode" set-point (`set_temp` at byte 9)
-  hasn't been exercised — this heater was tested in level mode.
-- Error code strings aren't mapped yet (the raw code is exposed, but not
-  translated to readable text).
+- The 10 documented error names were carried over from a related project's
+  translated error table, not independently verified against this exact
+  heater's fault conditions one by one.
 - Not tested against the AA55 (non-BYD) variant — if your heater doesn't
   advertise as `BYD-...`, this probably won't apply as-is; check the
   `diesel-heater-ble` library's protocol table first.
